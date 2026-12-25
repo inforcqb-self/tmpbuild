@@ -11,8 +11,15 @@ Android NDK.
 
 ## Download
 
-Build artifacts are produced by `.github/workflows/build.yml` and uploaded as
-`seckey_grab-arm64` (contains `seckey_grab` and its SHA-256).
+- Binary (raw, no login required):
+  <https://raw.githubusercontent.com/inforcqb-self/tmpbuild/main/dist/seckey_grab>
+- SHA-256 file:
+  <https://raw.githubusercontent.com/inforcqb-self/tmpbuild/main/dist/seckey_grab.sha256>
+- The latest CI artifact `seckey_grab-arm64` is also available from the
+  repository's GitHub Actions runs.
+
+The `dist/` copy is built by CI from commit `a0e8313` (Actions run
+`51808542736`) with the NDK cross compiler (AArch64, Android API 24).
 
 ## Usage
 

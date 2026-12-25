@@ -1,4 +1,4 @@
-seckey_grab
-seckey_grab_host
+/seckey_grab
+/seckey_grab_host
 *.o
-*.sha256
+/seckey_grab.sha256
