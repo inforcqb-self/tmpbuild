@@ -1,0 +1,62 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build seckey_grab (aarch64)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_CANDIDATE="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+
+          find_ndk() {
+            local d
+            for d in "$@"; do
+              if [ -n "$d" ] && [ -x "$d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" ]; then
+                echo "$d"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          if ! NDK="$(find_ndk "$NDK_CANDIDATE" "$SDK"/ndk/*)"; then
+            echo "No suitable NDK found; installing ndk;27.2.12479018"
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+            NDK="$(find_ndk "$SDK"/ndk/*)"
+          fi
+
+          test -n "$NDK"
+          echo "Using NDK: $NDK"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          "$CC" -O2 -Wall -Wextra -fPIE -pie -D_FILE_OFFSET_BITS=64 \
+            -o seckey_grab seckey_grab.c
+          file seckey_grab
+          sha256sum seckey_grab | tee seckey_grab.sha256
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h seckey_grab | head -25
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d seckey_grab | head -30
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: seckey_grab-arm64
+          path: |
+            seckey_grab
+            seckey_grab.sha256
+          if-no-files-found: error
