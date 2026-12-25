@@ -6,20 +6,28 @@
  *   <out>/manifest.txt                    human-readable manifest
  *   <out>/files/<absolute source path>    byte copies of candidate ELF files
  *   <out>/mem/<pid>_<name>_<start>-<end>.bin   optional in-memory segments
+ *   <out>.zip (or a sibling seckey_grab_out.zip)   store-only zip of <out>
  *
  * This tool is read-only with respect to the target: it reads files, /proc maps,
  * and (only with --mem) /proc/<pid>/mem.  It never dlopen()s target libraries
  * and never calls vendor code.  Analysis of the collected bytes is meant to be
  * done offline.
  *
+ * Default mode (no arguments):
+ *   If euid == 0, memory dumps are enabled automatically.  The tool writes to
+ *   /sdcard/Download/seckey_grab_<timestamp> (falling back to other storage
+ *   locations), then creates /sdcard/Download/seckey_grab_out.zip.  Send that
+ *   single zip file back for analysis.
+ *
  * Options:
- *   --out DIR          output directory (default: first writable of
- *                      /data/local/tmp/seckey_grab_out, /sdcard/seckey_grab_out)
+ *   --out DIR          output directory
  *   --dir DIR          additional directory to scan for candidate libraries
  *   --name SUBSTR      additional case-insensitive filename substring to match
  *   --no-files         do not copy files from disk
  *   --mem              also dump readable mappings of matched loaded libraries
  *                      (typically requires root / ptrace permission)
+ *   --no-mem           disable automatic memory dumping under root
+ *   --no-zip           do not create the result zip
  *   --pid PID[,PID..]  restrict --mem (and map listing) to these PIDs
  *   --max-mem-mb N     total memory-dump cap in MiB (default 128)
  *   --grep-symbol      also search non-matching *.so files in scanned dirs for
@@ -67,6 +75,8 @@ static FILE *g_log;
 static const char *g_out;
 static int g_no_files;
 static int g_do_mem;
+static int g_no_mem;
+static int g_zip = 1;
 static int g_grep_symbol;
 static unsigned long long g_mem_limit = 128ULL * 1024 * 1024;
 static unsigned long long g_mem_total;
@@ -244,6 +254,14 @@ static int is_candidate_name(const char *name)
     return 0;
 }
 
+static int have_cp_log_candidate(const StrVec *v)
+{
+    for (size_t i = 0; i < v->n; i++)
+        if (contains_ci(base_name(v->v[i]), "cp_log"))
+            return 1;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 
 static void write_all_checked(int fd, const void *buf, size_t len, const char *what)
@@ -315,11 +333,11 @@ done:
     return rc;
 }
 
-static void discover_path(const char *path, StrVec *cands, StrVec *tried)
+static void discover_path(const char *path, StrVec *cands, StrVec *tried, int force)
 {
     char clean[PATH_MAX];
     clean_mapped_path(path, clean, sizeof(clean));
-    if (!is_candidate_name(base_name(clean)))
+    if (!force && !is_candidate_name(base_name(clean)))
         return;
     strvec_add_unique(cands, clean);
     if (g_no_files)
@@ -401,12 +419,12 @@ static void scan_dir(const char *dir, StrVec *cands, StrVec *tried)
         if (!strstr(de->d_name, ".so"))
             continue;
         if (is_candidate_name(de->d_name)) {
-            discover_path(path, cands, tried);
+            discover_path(path, cands, tried, 0);
             continue;
         }
         if (g_grep_symbol && file_contains(path, TARGET_SYMBOL)) {
             logmsg("FOUND-BY-SYMBOL %s\n", path);
-            discover_path(path, cands, tried);
+            discover_path(path, cands, tried, 1);
         }
     }
     closedir(d);
@@ -914,7 +932,7 @@ static void scan_pid(int pid, StrVec *cands, StrVec *tried)
         clean_mapped_path(p, clean, sizeof(clean));
         if (!is_candidate_name(base_name(clean)))
             continue;
-        discover_path(clean, cands, tried);
+        discover_path(clean, cands, tried, 0);
         logmsg("MAP pid=%d comm=%s lib=%s range=0x%lx-0x%lx perms=%s off=0x%lx",
                pid, comm, clean, start, end, perms, offset);
         if (offset == 0)
@@ -973,6 +991,345 @@ static void scan_processes(StrVec *cands, StrVec *tried)
         scan_pid((int)v, cands, tried);
     }
     closedir(d);
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal store-only ZIP writer                                      */
+
+typedef struct {
+    char *name;
+    uint32_t crc;
+    uint32_t size;
+    uint32_t offset;
+    uint16_t time;
+    uint16_t date;
+} ZipEnt;
+
+typedef struct {
+    FILE *fp;
+    ZipEnt *ents;
+    size_t n, cap;
+    int err;
+    uint16_t time, date;
+} Zip;
+
+static uint32_t g_crc_table[256];
+static int g_crc_ready;
+
+static void crc32_init(void)
+{
+    for (uint32_t n = 0; n < 256; n++) {
+        uint32_t c = n;
+        for (int k = 0; k < 8; k++)
+            c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        g_crc_table[n] = c;
+    }
+    g_crc_ready = 1;
+}
+
+static uint32_t crc32_update(uint32_t crc, const void *data, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++)
+        crc = g_crc_table[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
+    return crc;
+}
+
+static void dos_datetime(uint16_t *date, uint16_t *time_out)
+{
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    int year = t.tm_year + 1900;
+    if (year < 1980)
+        year = 1980;
+    if (year > 2107)
+        year = 2107;
+    *date = (uint16_t)(((year - 1980) << 9) | ((t.tm_mon + 1) << 5) | t.tm_mday);
+    *time_out = (uint16_t)((t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec >> 1));
+}
+
+static void zput16(Zip *z, uint16_t v)
+{
+    unsigned char b[2] = { (unsigned char)(v & 0xff),
+                           (unsigned char)((v >> 8) & 0xff) };
+    if (fwrite(b, 1, sizeof(b), z->fp) != sizeof(b))
+        z->err = 1;
+}
+
+static void zput32(Zip *z, uint32_t v)
+{
+    unsigned char b[4] = { (unsigned char)(v & 0xff),
+                           (unsigned char)((v >> 8) & 0xff),
+                           (unsigned char)((v >> 16) & 0xff),
+                           (unsigned char)((v >> 24) & 0xff) };
+    if (fwrite(b, 1, sizeof(b), z->fp) != sizeof(b))
+        z->err = 1;
+}
+
+static void zput_data(Zip *z, const void *p, size_t n)
+{
+    if (n && fwrite(p, 1, n, z->fp) != n)
+        z->err = 1;
+}
+
+static int zip_file_crc(const char *path, uint32_t *crc_out, uint32_t *size_out)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    unsigned char *buf = (unsigned char *)malloc(1 << 20);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+    uint32_t crc = 0xffffffffu;
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf, 1 << 20);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (r == 0)
+            break;
+        crc = crc32_update(crc, buf, (size_t)r);
+        total += (uint64_t)r;
+        if (total > 0xffffffffULL) {
+            free(buf);
+            close(fd);
+            return -1;
+        }
+    }
+    free(buf);
+    close(fd);
+    *crc_out = crc ^ 0xffffffffu;
+    *size_out = (uint32_t)total;
+    return 0;
+}
+
+static int zip_copy_data(Zip *z, const char *path, uint32_t expected_size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    unsigned char *buf = (unsigned char *)malloc(1 << 20);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf, 1 << 20);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (r == 0)
+            break;
+        zput_data(z, buf, (size_t)r);
+        total += (uint64_t)r;
+        if (z->err)
+            break;
+    }
+    free(buf);
+    close(fd);
+    return (z->err || total != expected_size) ? -1 : 0;
+}
+
+static void zip_entry_push(Zip *z, const char *name, uint32_t crc,
+                           uint32_t size, uint32_t offset)
+{
+    if (z->n == z->cap) {
+        size_t nc = z->cap ? z->cap * 2 : 64;
+        ZipEnt *nv = (ZipEnt *)realloc(z->ents, nc * sizeof(ZipEnt));
+        if (!nv) {
+            z->err = 1;
+            return;
+        }
+        z->ents = nv;
+        z->cap = nc;
+    }
+    char *copy = strdup(name);
+    if (!copy) {
+        z->err = 1;
+        return;
+    }
+    z->ents[z->n].name = copy;
+    z->ents[z->n].crc = crc;
+    z->ents[z->n].size = size;
+    z->ents[z->n].offset = offset;
+    z->ents[z->n].time = z->time;
+    z->ents[z->n].date = z->date;
+    z->n++;
+}
+
+static void zip_add_file(Zip *z, const char *diskpath, const char *arcname)
+{
+    if (z->err)
+        return;
+    size_t nl = strlen(arcname);
+    if (nl == 0 || nl > 0xffff) {
+        z->err = 1;
+        return;
+    }
+    uint32_t crc = 0, size = 0;
+    if (zip_file_crc(diskpath, &crc, &size) != 0) {
+        errmsg("zip: cannot read %s\n", diskpath);
+        z->err = 1;
+        return;
+    }
+    off_t off = ftello(z->fp);
+    if (off < 0 || (uint64_t)off > 0xffffffffULL) {
+        z->err = 1;
+        return;
+    }
+    zput32(z, 0x04034b50);
+    zput16(z, 20);          /* version needed */
+    zput16(z, 0x0800);      /* UTF-8 names */
+    zput16(z, 0);           /* store */
+    zput16(z, z->time);
+    zput16(z, z->date);
+    zput32(z, crc);
+    zput32(z, size);
+    zput32(z, size);
+    zput16(z, (uint16_t)nl);
+    zput16(z, 0);
+    zput_data(z, arcname, nl);
+    if (!z->err && zip_copy_data(z, diskpath, size) != 0)
+        z->err = 1;
+    if (!z->err)
+        zip_entry_push(z, arcname, crc, size, (uint32_t)off);
+}
+
+static void zip_walk(Zip *z, const char *dirpath, const char *rel)
+{
+    if (z->err)
+        return;
+    DIR *d = opendir(dirpath);
+    if (!d) {
+        z->err = 1;
+        return;
+    }
+    for (;;) {
+        struct dirent *de = readdir(d);
+        if (!de)
+            break;
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char childpath[PATH_MAX], childrel[PATH_MAX];
+        int n1 = snprintf(childpath, sizeof(childpath), "%s/%s", dirpath, de->d_name);
+        int n2;
+        if (rel[0])
+            n2 = snprintf(childrel, sizeof(childrel), "%s/%s", rel, de->d_name);
+        else
+            n2 = snprintf(childrel, sizeof(childrel), "%s", de->d_name);
+        if (n1 < 0 || (size_t)n1 >= sizeof(childpath) ||
+            n2 < 0 || (size_t)n2 >= sizeof(childrel)) {
+            z->err = 1;
+            break;
+        }
+        struct stat st;
+        if (lstat(childpath, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+            zip_walk(z, childpath, childrel);
+        else if (S_ISREG(st.st_mode))
+            zip_add_file(z, childpath, childrel);
+        if (z->err)
+            break;
+    }
+    closedir(d);
+}
+
+static int zip_finish(Zip *z)
+{
+    off_t cd_off = ftello(z->fp);
+    if (cd_off < 0 || (uint64_t)cd_off > 0xffffffffULL || z->n > 0xffff) {
+        z->err = 1;
+        return -1;
+    }
+    for (size_t i = 0; i < z->n; i++) {
+        ZipEnt *e = &z->ents[i];
+        size_t nl = strlen(e->name);
+        zput32(z, 0x02014b50);
+        zput16(z, 0x031e);   /* made by Unix, zip 3.0 */
+        zput16(z, 20);       /* version needed */
+        zput16(z, 0x0800);   /* UTF-8 names */
+        zput16(z, 0);        /* store */
+        zput16(z, e->time);
+        zput16(z, e->date);
+        zput32(z, e->crc);
+        zput32(z, e->size);
+        zput32(z, e->size);
+        zput16(z, (uint16_t)nl);
+        zput16(z, 0);        /* extra */
+        zput16(z, 0);        /* comment */
+        zput16(z, 0);        /* disk start */
+        zput16(z, 0);        /* internal attrs */
+        zput32(z, 0x81a40000u); /* 0100644 << 16 */
+        zput32(z, e->offset);
+        zput_data(z, e->name, nl);
+        if (z->err)
+            return -1;
+    }
+    off_t cd_end = ftello(z->fp);
+    if (cd_end < 0 || (uint64_t)(cd_end - cd_off) > 0xffffffffULL) {
+        z->err = 1;
+        return -1;
+    }
+    uint32_t cd_size = (uint32_t)(cd_end - cd_off);
+    zput32(z, 0x06054b50);
+    zput16(z, 0);        /* this disk */
+    zput16(z, 0);        /* cd start disk */
+    zput16(z, (uint16_t)z->n);
+    zput16(z, (uint16_t)z->n);
+    zput32(z, cd_size);
+    zput32(z, (uint32_t)cd_off);
+    zput16(z, 0);        /* comment length */
+    return z->err ? -1 : 0;
+}
+
+static int create_zip(const char *root, const char *zip_path, uint64_t *zip_size)
+{
+    Zip z;
+    memset(&z, 0, sizeof(z));
+    if (!g_crc_ready)
+        crc32_init();
+    z.fp = fopen(zip_path, "wb");
+    if (!z.fp) {
+        errmsg("zip: cannot open %s: %s\n", zip_path, strerror(errno));
+        return -1;
+    }
+    dos_datetime(&z.date, &z.time);
+    zip_walk(&z, root, "");
+    if (!z.err)
+        zip_finish(&z);
+    if (fclose(z.fp) != 0)
+        z.err = 1;
+    if (z.err) {
+        errmsg("zip: creation failed; removing %s\n", zip_path);
+        unlink(zip_path);
+    } else {
+        chmod(zip_path, 0644);
+        if (zip_size) {
+            struct stat st;
+            if (stat(zip_path, &st) == 0)
+                *zip_size = (uint64_t)st.st_size;
+            else
+                *zip_size = 0;
+        }
+    }
+    for (size_t i = 0; i < z.n; i++)
+        free(z.ents[i].name);
+    free(z.ents);
+    return z.err ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1044,14 +1401,24 @@ static void print_device_info(void)
 static void usage(FILE *out)
 {
     fprintf(out,
-        "Usage: " PROG " [--out DIR] [--dir DIR]... [--name SUBSTR]...\n"
-        "                 [--no-files] [--mem] [--pid PID[,PID...]]\n"
-        "                 [--max-mem-mb N] [--grep-symbol] [--help]\n"
+        "Usage: " PROG " [options]\n"
         "\n"
-        "Collects vivo SecKey-related ELF libraries (names containing cp_log,\n"
-        "seckey, vcipher, iqoosecure, seckeysdk, or --name) and records their\n"
-        "process mappings. --mem additionally dumps readable loaded segments\n"
-        "from /proc/<pid>/mem (normally requires root/ptrace permission).\n");
+        "Default (no options):\n"
+        "  Run as root and send back /sdcard/Download/seckey_grab_out.zip.\n"
+        "  The tool writes /sdcard/Download/seckey_grab_<time>/ and packs it.\n"
+        "  Under root it also dumps readable loaded memory mappings.\n"
+        "\n"
+        "Options:\n"
+        "  --out DIR          output directory\n"
+        "  --dir DIR          extra directory to scan (repeatable)\n"
+        "  --name SUBSTR      extra filename substring to match (repeatable)\n"
+        "  --no-files         do not copy files from disk\n"
+        "  --mem / --no-mem   enable/disable memory dumps (root: on by default)\n"
+        "  --no-zip           do not create the result zip\n"
+        "  --pid PID[,PID..]  restrict map scan/memory dump to these PIDs\n"
+        "  --max-mem-mb N     total memory-dump cap in MiB (default 128)\n"
+        "  --grep-symbol      scan all *.so files for the target symbol\n"
+        "  --help\n");
 }
 
 static int parse_pids(const char *arg)
@@ -1084,6 +1451,7 @@ int main(int argc, char **argv)
 {
     StrVec cands = {0}, tried = {0};
     char out_choice[PATH_MAX] = "";
+    char zip_choice[PATH_MAX] = "";
     const char *out_arg = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -1109,6 +1477,11 @@ int main(int argc, char **argv)
             g_no_files = 1;
         } else if (strcmp(a, "--mem") == 0) {
             g_do_mem = 1;
+        } else if (strcmp(a, "--no-mem") == 0) {
+            g_do_mem = 0;
+            g_no_mem = 1;
+        } else if (strcmp(a, "--no-zip") == 0) {
+            g_zip = 0;
         } else if (strcmp(a, "--pid") == 0 && i + 1 < argc) {
             if (parse_pids(argv[++i]) != 0)
                 return 2;
@@ -1128,37 +1501,63 @@ int main(int argc, char **argv)
         }
     }
 
-    static const char *const defaults[] = {
-        "/data/local/tmp/seckey_grab_out",
-        "/sdcard/seckey_grab_out",
-        "/storage/emulated/0/seckey_grab_out",
-        "/tmp/seckey_grab_out",
-        "./seckey_grab_out",
-        NULL
-    };
+    if (geteuid() == 0 && !g_no_mem)
+        g_do_mem = 1;
+
     int opened = 0;
+    time_t now = time(NULL);
+    struct tm tmv;
+    char stamp[32] = "";
+    localtime_r(&now, &tmv);
+    strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
+
     if (out_arg) {
         snprintf(out_choice, sizeof(out_choice), "%s", out_arg);
+        size_t l = strlen(out_choice);
+        while (l > 1 && out_choice[l - 1] == '/')
+            out_choice[--l] = '\0';
         if (mkdir_p(out_choice, 0755) != 0) {
             errmsg("cannot create %s: %s\n", out_choice, strerror(errno));
             return 1;
         }
-        char mp[PATH_MAX];
+        char mp[PATH_MAX + 16];
         snprintf(mp, sizeof(mp), "%s/manifest.txt", out_choice);
         g_log = fopen(mp, "w");
-        if (g_log)
+        if (g_log) {
             opened = 1;
-        else
+            if (g_zip)
+                snprintf(zip_choice, sizeof(zip_choice), "%s.zip", out_choice);
+        } else {
             errmsg("cannot write %s: %s\n", mp, strerror(errno));
+        }
     } else {
-        for (size_t i = 0; defaults[i]; i++) {
-            if (mkdir_p(defaults[i], 0755) != 0)
+        static const char *const bases[] = {
+            "/sdcard/Download",
+            "/storage/emulated/0/Download",
+            "/sdcard",
+            "/storage/emulated/0",
+            "/data/media/0/Download",
+            "/data/local/tmp",
+            "/tmp",
+            ".",
+            NULL
+        };
+        for (size_t i = 0; bases[i]; i++) {
+            char cand[PATH_MAX];
+            if (snprintf(cand, sizeof(cand), "%s/seckey_grab_%s", bases[i], stamp) >=
+                (int)sizeof(cand))
                 continue;
-            char mp[PATH_MAX];
-            snprintf(mp, sizeof(mp), "%s/manifest.txt", defaults[i]);
-            g_log = fopen(mp, "w");
-            if (g_log) {
-                snprintf(out_choice, sizeof(out_choice), "%s", defaults[i]);
+            if (mkdir_p(cand, 0755) != 0)
+                continue;
+            char mp[PATH_MAX + 16];
+            snprintf(mp, sizeof(mp), "%s/manifest.txt", cand);
+            FILE *f = fopen(mp, "w");
+            if (f) {
+                g_log = f;
+                snprintf(out_choice, sizeof(out_choice), "%s", cand);
+                if (g_zip)
+                    snprintf(zip_choice, sizeof(zip_choice),
+                             "%s/seckey_grab_out.zip", bases[i]);
                 opened = 1;
                 break;
             }
@@ -1172,6 +1571,10 @@ int main(int argc, char **argv)
 
     logmsg("# " PROG " manifest v1\n");
     logmsg("out=%s\n", g_out);
+    logmsg("euid=%d root=%d mem_enabled=%d zip_enabled=%d\n",
+           (int)geteuid(), (int)(geteuid() == 0), g_do_mem, g_zip);
+    if (g_zip)
+        logmsg("zip_target=%s\n", zip_choice);
     logmsg("args:");
     for (int i = 1; i < argc; i++)
         logmsg(" %s", argv[i]);
@@ -1197,6 +1600,16 @@ int main(int argc, char **argv)
     logmsg("\n=== scan processes ===\n");
     scan_processes(&cands, &tried);
 
+    if (!g_grep_symbol && !have_cp_log_candidate(&cands)) {
+        logmsg("\nNo *cp_log* candidate found; scanning all .so files for %s\n",
+               TARGET_SYMBOL);
+        g_grep_symbol = 1;
+        for (size_t i = 0; libdirs[i]; i++)
+            scan_dir(libdirs[i], &cands, &tried);
+        for (size_t i = 0; i < g_ndirs; i++)
+            scan_dir(g_extra_dirs[i], &cands, &tried);
+    }
+
     logmsg("\n=== elf reports ===\n");
     for (size_t i = 0; i < cands.n; i++)
         elf_report_file(cands.v[i]);
@@ -1206,15 +1619,56 @@ int main(int argc, char **argv)
            cands.n, g_copied_files, g_mem_dumps, g_mem_total);
     logmsg("processes_scanned=%llu processes_maps_denied=%llu\n",
            g_pid_seen, g_pid_denied);
+    if (!g_do_mem)
+        logmsg("NOTE=%s\n", geteuid() != 0 ? "not_root_memory_disabled"
+                                            : "memory_disabled_by_--no-mem");
     logmsg("DONE\n");
 
+    fflush(g_log);
     if (g_log)
         fclose(g_log);
+    g_log = NULL;
+
+    int zrc = 0;
+    uint64_t zsize = 0;
+    if (g_zip) {
+        if (!zip_choice[0]) {
+            errmsg("zip: no target path\n");
+            zrc = -1;
+        } else {
+            logmsg("creating %s ...\n", zip_choice);
+            zrc = create_zip(g_out, zip_choice, &zsize);
+            if (zrc == 0)
+                logmsg("ZIP_OK %s bytes=%llu\n", zip_choice,
+                       (unsigned long long)zsize);
+            else
+                errmsg("ZIP_FAILED %s\n", zip_choice);
+        }
+    }
+
+    printf("\n===== RESULT =====\n");
+    printf("RESULT_DIR=%s\n", g_out);
+    if (g_zip && zrc == 0) {
+        printf("RESULT_ZIP=%s\nSEND_THIS=%s\n", zip_choice, zip_choice);
+        printf("请发送上面这个文件 / Send the zip file above.\n");
+    } else if (g_zip)
+        printf("RESULT_ZIP_FAILED (send the whole RESULT_DIR instead)\n");
+    else
+        printf("RESULT_ZIP=(disabled)\n");
+    if (!g_do_mem) {
+        if (geteuid() != 0)
+            printf("NOTE=memory capture skipped (not root)\n");
+        else
+            printf("NOTE=memory capture disabled by --no-mem\n");
+    }
+    printf("==================\n");
+
+    fflush(stdout);
     for (size_t i = 0; i < cands.n; i++)
         free(cands.v[i]);
     free(cands.v);
     for (size_t i = 0; i < tried.n; i++)
         free(tried.v[i]);
     free(tried.v);
-    return 0;
+    return (g_zip && zrc != 0) ? 1 : 0;
 }
