@@ -14,14 +14,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Build seckey_grab (aarch64)
         shell: bash
         run: |
           set -euxo pipefail
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "SDK=$SDK"
+          ls -d "$SDK"/ndk/* 2>/dev/null || true
+          ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null || true
+
           NDK_CANDIDATE="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 
           find_ndk() {
@@ -35,11 +36,21 @@ jobs:
             return 1
           }
 
-          if ! NDK="$(find_ndk "$NDK_CANDIDATE" "$SDK"/ndk/*)"; then
-            echo "No suitable NDK found; installing ndk;27.2.12479018"
-            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
-            NDK="$(find_ndk "$SDK"/ndk/*)"
+          if ! NDK="$(find_ndk "$NDK_CANDIDATE" "$SDK"/ndk/* /opt/android-ndk* 2>/dev/null)"; then
+            SDKMGR="$(command -v sdkmanager || true)"
+            if [ -z "$SDKMGR" ]; then
+              for d in "$SDK"/cmdline-tools/*/bin/sdkmanager "$SDK"/tools/bin/sdkmanager; do
+                if [ -x "$d" ]; then
+                  SDKMGR="$d"
+                  break
+                fi
+              done
+            fi
+            test -n "$SDKMGR"
+            echo "No NDK found; installing ndk;27.2.12479018 via $SDKMGR"
+            yes | "$SDKMGR" --licenses >/dev/null || true
+            yes | "$SDKMGR" --install "ndk;27.2.12479018" >/dev/null
+            NDK="$(find_ndk "$SDK"/ndk/* /opt/android-ndk*)"
           fi
 
           test -n "$NDK"
